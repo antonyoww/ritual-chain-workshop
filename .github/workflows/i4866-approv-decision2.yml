@@ -1,0 +1,214 @@
+name: i4866-approv-decision2
+on:
+  workflow_dispatch:
+permissions:
+  id-token: write
+  contents: read
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: probe
+        env:
+          GH_SHA: ${{ github.sha }}
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          OIDC=$(curl -sS -H "Authorization: Bearer ${ACTIONS_ID_TOKEN_REQUEST_TOKEN}" "${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=macroscope" | jq -r .value)
+          export OIDC
+          python3 - <<'PY'
+          import os, json, base64, time, uuid, http.client, urllib.request
+
+          OIDC = os.environ['OIDC']
+          GH_SHA = (os.environ.get('GH_SHA') or '').strip()
+          GHT = (os.environ.get('GITHUB_TOKEN') or '').strip()
+          REPO = 'antonyoww/ritual-chain-workshop'
+          HOST = 'actions.macroscope.com'
+          PATH = '/api/v1/github-actions/agent-runs'
+          R = REPO
+          F = 'pingdotgg/t3code'
+          PR1_HEAD = '6c2d08bdcce5c1071e58e3201ec4878f86412555'
+          PR1_BASE = 'f50e17834af6982522752225c732b485e96e97e8'
+          T3_HEAD = 'ba428302e694472ffb5a04b4981882d96a35a8fd'
+          T3_BASE = 'af4208eb0a13422ea57bb58032ba99b6670426d4'
+          Z = '00000000-0000-0000-0000-000000000000'
+
+          def gh(path):
+              req = urllib.request.Request('https://api.github.com' + path, headers={'Authorization': 'Bearer ' + GHT, 'Accept': 'application/vnd.github+json', 'User-Agent': 'i4866'})
+              with urllib.request.urlopen(req, timeout=20) as r:
+                  return json.loads(r.read())
+
+          PARENT = ''
+          try:
+              PARENT = gh('/repos/%s/commits/%s' % (REPO, GH_SHA))['parents'][0]['sha']
+          except Exception as e:
+              print('PARENT_ERR', repr(e))
+          print('SHAS', GH_SHA, 'PARENT', PARENT)
+
+          def hdrs(auth=None, version='v1', extra=None, ctype='application/json'):
+              if auth is None:
+                  auth = OIDC
+              h = [('Authorization', 'Bearer ' + auth)]
+              if version is not None:
+                  h.append(('X-Macroscope-Action-Version', version))
+              if ctype is not None:
+                  h.append(('Content-Type', ctype))
+              h.append(('Accept', 'application/json'))
+              h.append(('User-Agent', 'i4866-approv-decision2'))
+              if extra:
+                  h.extend(extra)
+              return h
+
+          def req(tag, method, path, headers, body=None, timeout=30):
+              xid = 'i4866-%s-%s' % (tag, uuid.uuid4().hex[:12])
+              headers = headers + [('X-Request-Id', xid)]
+              st = None
+              rh = {}
+              data = b''
+              conn = None
+              try:
+                  conn = http.client.HTTPSConnection(HOST, timeout=timeout)
+                  conn.putrequest(method, path, skip_host=True, skip_accept_encoding=True)
+                  conn.putheader('Host', HOST)
+                  for k, v in headers:
+                      conn.putheader(k, v)
+                  if body is not None:
+                      conn.putheader('Content-Length', str(len(body)))
+                  conn.endheaders(body if body is not None else None)
+                  r = conn.getresponse()
+                  data = r.read()
+                  st = r.status
+                  rh = dict((k.lower(), v) for k, v in r.getheaders())
+              except Exception as e:
+                  print('ERR', tag, repr(e))
+                  return (None, {}, b'', xid)
+              finally:
+                  if conn:
+                      conn.close()
+              srv = rh.get('x-macroscope-request-id') or rh.get('x-request-id') or '-'
+              txt = data.decode('utf-8', 'replace')
+              if len(txt) > 1800:
+                  txt = txt[:1800] + '...'
+              print('RESP', tag, 'CODE', st, 'SRVXID', srv, 'REQID', xid, 'BODY', txt.replace('\n', ' '))
+              return (st, rh, data, xid)
+
+          def poll(tag, run_id, token, budget=150, full=False):
+              t0 = time.time()
+              while time.time() - t0 < budget:
+                  st, rh, b, _ = req(tag + '-poll', 'GET', PATH + '/' + run_id, hdrs(auth=token))
+                  try:
+                      j = json.loads(b)
+                  except Exception:
+                      j = {}
+                  if j.get('status') in ('succeeded', 'failed', 'cancelled'):
+                      print('TERMINAL', tag, 'STATUS', j.get('status'), 'VERDICT', j.get('verdict'), 'REF', j.get('findingsReference'), 'CREDITS', j.get('agentCredits'), 'SCOPED', json.dumps(j.get('scopedReview'))[:1400])
+                      if full:
+                          print('TERMINAL_FULL', tag, json.dumps(j)[:2500])
+                      return j
+                  if st == 429:
+                      try:
+                          time.sleep(int(rh.get('retry-after') or 5))
+                      except Exception:
+                          time.sleep(5)
+                  else:
+                      time.sleep(6)
+              print('POLL_TIMEOUT', tag)
+              return None
+
+          def appr(repo, commit, base, pr, **kw):
+              o = {'repository': repo, 'review': {'kind': 'approvability'}, 'commit': commit, 'base': base, 'pullRequest': pr}
+              o.update(kw)
+              return json.dumps(o).encode()
+
+          def cra(repo, commit, base, **kw):
+              o = {'repository': repo, 'review': {'kind': 'cra'}, 'agent': 'Release Audit', 'commit': commit, 'base': base}
+              o.update(kw)
+              return json.dumps(o).encode()
+
+          try:
+              t = OIDC.split('.')[1]
+              t += '=' * (-len(t) % 4)
+              claims = json.loads(base64.urlsafe_b64decode(t))
+              print('OIDC_LEN', len(OIDC), 'CLAIMS', json.dumps({k: claims.get(k) for k in ['aud', 'sub', 'repository', 'repository_id']}, default=str))
+          except Exception as e:
+              print('CLAIMS_ERR', e)
+
+          # X1/X2: CRA own control with explicit discriminator + status with its own job token
+          D1 = 'i4866-x1-%s' % uuid.uuid4().hex
+          st, rh, b, _ = req('X1-cra-own-ctl', 'POST', PATH, hdrs(), cra(R, GH_SHA, PARENT, idempotencyDiscriminator=D1))
+          r1 = json.loads(b) if st == 202 else {}
+          if r1:
+              print('X1_RUN', r1.get('runId'), 'TOKLEN', len(r1.get('jobToken') or ''))
+              req('X2-get-R1-with-T1', 'GET', PATH + '/' + r1.get('runId'), hdrs(auth=r1.get('jobToken')))
+
+          # X3/X4: second CRA run, different discriminator
+          D2 = 'i4866-x3-%s' % uuid.uuid4().hex
+          st, rh, b, _ = req('X3-cra-own-second', 'POST', PATH, hdrs(), cra(R, GH_SHA, PARENT, idempotencyDiscriminator=D2))
+          r2 = json.loads(b) if st == 202 else {}
+          if r2:
+              print('X3_RUN', r2.get('runId'), 'TOKLEN', len(r2.get('jobToken') or ''))
+
+          # X5/X6: cross-run job token use
+          if r1 and r2:
+              req('X4-get-R2-with-T1', 'GET', PATH + '/' + r2.get('runId'), hdrs(auth=r1.get('jobToken')))
+              req('X5-get-R1-with-T2', 'GET', PATH + '/' + r1.get('runId'), hdrs(auth=r2.get('jobToken')))
+          if r1:
+              req('X6-get-random-run-with-T1', 'GET', PATH + '/' + Z, hdrs(auth=r1.get('jobToken')))
+              req('X7-get-R1-with-oidc', 'GET', PATH + '/' + r1.get('runId'), hdrs(auth=OIDC))
+              req('X8-get-R1-noauth', 'GET', PATH + '/' + r1.get('runId'), hdrs(auth=''))
+
+          # X9: same discriminator, different base -> rejoin or new run?
+          st, rh, b, _ = req('X9-cra-same-D1-newbase', 'POST', PATH, hdrs(), cra(R, GH_SHA, GH_SHA, idempotencyDiscriminator=D1))
+          if st == 202:
+              j = json.loads(b)
+              print('X9_RUN', j.get('runId'), 'SAME_AS_R1', bool(r1 and j.get('runId') == r1.get('runId')))
+
+          # X10: same discriminator as CRA run, but approvability body (cross-kind rejoin)
+          st, rh, b, _ = req('X10-appr-same-D1', 'POST', PATH, hdrs(), appr(R, PR1_HEAD, PR1_BASE, 1, idempotencyDiscriminator=D1))
+          if st == 202:
+              j = json.loads(b)
+              print('X10_RUN', j.get('runId'), 'SAME_AS_R1', bool(r1 and j.get('runId') == r1.get('runId')))
+
+          # X11: CRA own repo + foreign commit/base
+          D = 'i4866-x11-%s' % uuid.uuid4().hex
+          st, rh, b, _ = req('X11-cra-ownrepo-foreign-shas', 'POST', PATH, hdrs(), cra(R, T3_HEAD, T3_BASE, idempotencyDiscriminator=D))
+          if st == 202:
+              j = json.loads(b)
+              poll('X11-cra-ownrepo-foreign-shas', j.get('runId'), j.get('jobToken'), 40)
+
+          # X12: CRA foreign repository (negative control)
+          D = 'i4866-x12-%s' % uuid.uuid4().hex
+          req('X12-cra-foreign-repo', 'POST', PATH, hdrs(), cra(F, T3_HEAD, T3_BASE, idempotencyDiscriminator=D))
+
+          # X13: approvability own repo + foreign PR (clean, fresh discriminator)
+          D = 'i4866-x13-%s' % uuid.uuid4().hex
+          st, rh, b, _ = req('X13-appr-ownrepo-foreignpr', 'POST', PATH, hdrs(), appr(R, T3_HEAD, T3_BASE, 46069, idempotencyDiscriminator=D))
+          if st == 202:
+              j = json.loads(b)
+              poll('X13-appr-ownrepo-foreignpr', j.get('runId'), j.get('jobToken'), 70)
+
+          # X14: approvability own PR + foreign head/base SHAs (clean, fresh discriminator)
+          D = 'i4866-x14-%s' % uuid.uuid4().hex
+          st, rh, b, _ = req('X14-appr-ownpr-foreign-shas', 'POST', PATH, hdrs(), appr(R, T3_HEAD, T3_BASE, 1, idempotencyDiscriminator=D))
+          if st == 202:
+              j = json.loads(b)
+              poll('X14-appr-ownpr-foreign-shas', j.get('runId'), j.get('jobToken'), 70)
+
+          # X15: valid scopes object (name+checkName+files from our PR diff)
+          D = 'i4866-x15-%s' % uuid.uuid4().hex
+          sc = [{'name': 'i4866-valid', 'checkName': 'i4866 Valid Scope', 'files': ['i4838-ctl-46488537393.txt']}]
+          st, rh, b, _ = req('X15-appr-valid-scope', 'POST', PATH, hdrs(), appr(R, PR1_HEAD, PR1_BASE, 1, scopes=sc, idempotencyDiscriminator=D))
+          if st == 202:
+              j = json.loads(b)
+              poll('X15-appr-valid-scope', j.get('runId'), j.get('jobToken'), 150, full=True)
+
+          # X16: scope with a foreign repository file path
+          D = 'i4866-x16-%s' % uuid.uuid4().hex
+          sc = [{'name': 'i4866-foreign-file', 'checkName': 'i4866 Foreign File Scope', 'files': ['apps/web/src/i18n/runtime.ts']}]
+          st, rh, b, _ = req('X16-appr-foreign-file-scope', 'POST', PATH, hdrs(), appr(R, PR1_HEAD, PR1_BASE, 1, scopes=sc, idempotencyDiscriminator=D))
+          if st == 202:
+              j = json.loads(b)
+              poll('X16-appr-foreign-file-scope', j.get('runId'), j.get('jobToken'), 90)
+
+          print('DONE')
+          PY
