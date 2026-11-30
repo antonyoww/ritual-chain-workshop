@@ -9,11 +9,16 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - name: mint
+      - name: mint-and-replay
         run: |
-          set -e
+          set -u
           for AUD in "github-api-gateway.murmur.dev" "murmur-gateway" "murmur" "https://github-api-gateway.murmur.dev"; do
             TOK=$(curl -sS -H "Authorization: Bearer ${ACTIONS_ID_TOKEN_REQUEST_TOKEN}" "${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=${AUD}" | jq -r .value)
-            echo "OIDCAUD=${AUD}"
-            echo "OIDCTOK=${TOK}"
+            for EP in "api/v3/user" "api/v3/installation/repositories"; do
+              CODE=$(curl -sS -o /tmp/b -w '%{http_code}' --max-time 25 -H "Authorization: Bearer ${TOK}" -H "X-Request-Id: i4830-ghoidc" -H "Accept: application/vnd.github+json" -H "User-Agent: git/2.43.0" "https://github-api-gateway.murmur.dev/${EP}")
+              echo "REPLAY aud=${AUD} ep=${EP} code=${CODE} body=$(head -c 200 /tmp/b | tr '\n' ' ')"
+            done
           done
+          echo "CONTROL invalid token:"
+          CODE=$(curl -sS -o /tmp/b -w '%{http_code}' --max-time 25 -H "Authorization: Bearer not.a.jwt" "https://github-api-gateway.murmur.dev/api/v3/user")
+          echo "REPLAY invalid code=${CODE} body=$(head -c 200 /tmp/b | tr '\n' ' ')"
