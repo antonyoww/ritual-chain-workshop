@@ -1,4 +1,4 @@
-name: i4612-oidc-probe
+name: i4612-oidc-probe-v2
 on:
   push:
   workflow_dispatch:
@@ -8,13 +8,14 @@ permissions:
 jobs:
   probe:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - name: probe
         run: |
           OIDC=$(curl -sS -H "Authorization: Bearer ${ACTIONS_ID_TOKEN_REQUEST_TOKEN}" "${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=macroscope" | jq -r .value)
           export OIDC
           python3 - <<'PY'
-          import os, json, base64, urllib.request, urllib.error, time
+          import os, json, base64, urllib.request, urllib.error, time, uuid
           oidc=os.environ['OIDC']
           print('OIDC_LEN', len(oidc))
           t=oidc.split('.')[1]; t+='='*(-len(t)%4)
@@ -25,39 +26,62 @@ jobs:
               with urllib.request.urlopen(req, timeout=30) as r: return json.loads(r.read())
           own_sha=gh('https://api.github.com/repos/antonyoww/ritual-chain-workshop/commits?per_page=1')[0]['sha']
           print('OWN_SHA', own_sha)
-          foreign={'prassoai/macroscope-actions':'5ffc27dc4aa49b9e750892d5ae92e4fbd0f40f0f','octocat/Hello-World':'7fd1a60b01f91b314f59955a4e4d4e80d8edf11d'}
-          res={}
-          def post(tag, repo, sha, extra=None):
-              body={'repository':repo,'review':{'kind':'cra'},'agent':'Release Audit','commit':sha,'idempotencyDiscriminator':'i4612-%s-%d'%(tag,int(time.time()*1000))}
-              if extra: body.update(extra)
+          try:
+              own_parent=gh('https://api.github.com/repos/antonyoww/ritual-chain-workshop/commits/'+own_sha)['parents'][0]['sha']
+          except Exception:
+              own_parent=own_sha
+          print('OWN_PARENT', own_parent)
+          API='https://actions.macroscope.com/api/v1/github-actions/agent-runs'
+          def hdr(auth):
+              return {'Authorization':'Bearer '+auth,'X-Macroscope-Action-Version':'v1','Content-Type':'application/json','Accept':'application/json','User-Agent':'i4612'}
+          def post(tag, body):
               data=json.dumps(body).encode()
-              req=urllib.request.Request('https://actions.macroscope.com/api/v1/github-actions/agent-runs', data=data, headers={'Authorization':'Bearer '+oidc,'X-Macroscope-Action-Version':'v1','Content-Type':'application/json','Accept':'application/json','User-Agent':'i4612'}, method='POST')
+              req=urllib.request.Request(API, data=data, headers=hdr(oidc), method='POST')
+              t0=time.time(); th=None
               try:
-                  with urllib.request.urlopen(req, timeout=60) as r:
-                      code=r.status; txt=r.read().decode('utf-8','replace'); hdrs=dict(r.headers)
+                  with urllib.request.urlopen(req, timeout=240) as r:
+                      code=r.status; txt=r.read().decode('utf-8','replace'); th=r.headers
               except urllib.error.HTTPError as e:
-                  code=e.code; txt=e.read().decode('utf-8','replace'); hdrs=dict(e.headers)
+                  code=e.code; txt=e.read().decode('utf-8','replace'); th=e.headers
               except Exception as e:
-                  code=None; txt=str(e); hdrs={}
-              print('RESULT', tag, 'CODE', code, 'XREQID', hdrs.get('X-Request-Id') or hdrs.get('X-Request-ID'), 'BODY', txt[:600])
-              res[tag]=(code,txt)
-              time.sleep(0.5)
-          post('own','antonyoww/ritual-chain-workshop',own_sha)
-          post('foreign_actions','prassoai/macroscope-actions',foreign['prassoai/macroscope-actions'])
-          post('foreign_hello','octocat/Hello-World',foreign['octocat/Hello-World'])
-          post('fields','antonyoww/ritual-chain-workshop',own_sha,{'repositoryId':1355306876,'installationId':169643578,'githubActionsAgentRunsWebEnabled':True})
-          post('approx_own','antonyoww/ritual-chain-workshop',own_sha,{'review':{'kind':'approvability'},'base':own_sha,'pullRequest':1})
-          for tag,(code,txt) in list(res.items()):
-              try: j=json.loads(txt)
-              except Exception: j={}
-              jt=j.get('jobToken') or j.get('job_token'); rid=j.get('runId') or j.get('run_id')
-              print('RUN', tag, 'rid', rid, 'jt_len', len(jt or ''))
-              if jt and rid:
-                  for label,ru in [('ownrun',rid),('crossrun','00000000-0000-0000-0000-000000000000')]:
-                      req=urllib.request.Request('https://actions.macroscope.com/api/v1/github-actions/agent-runs/'+ru, headers={'Authorization':'Bearer '+jt,'X-Macroscope-Action-Version':'v1','Accept':'application/json','User-Agent':'i4612'})
-                      try:
-                          with urllib.request.urlopen(req, timeout=60) as r: c=r.status; b=r.read().decode('utf-8','replace')
-                      except urllib.error.HTTPError as e: c=e.code; b=e.read().decode('utf-8','replace')
-                      except Exception as e: c=None; b=str(e)
-                      print('STATUS', tag, label, 'CODE', c, 'BODY', b[:500])
+                  code=None; txt=str(e); th=None
+              ms=int((time.time()-t0)*1000)
+              xid=th.get('X-Request-Id') if th else None
+              print('RESULT', tag, 'CODE', code, 'MS', ms, 'XREQID', xid, 'BODY', txt[:1500])
+              try: return json.loads(txt)
+              except Exception: return {}
+          base={'review':{'kind':'cra'},'agent':'Release Audit','commit':own_sha,'base':own_parent}
+          def mk(tag, repo, extra=None):
+              b=dict(base); b['repository']=repo; b['idempotencyDiscriminator']='i4612v2-%s-%s'%(tag,uuid.uuid4())
+              if extra: b.update(extra)
+              return b
+          r_own=post('own', mk('own','antonyoww/ritual-chain-workshop'))
+          r_fields=post('fields', mk('fields','antonyoww/ritual-chain-workshop',{'repositoryId':1355306876,'installationId':169643578,'githubActionsAgentRunsWebEnabled':True}))
+          post('foreign_actions', mk('foreign_actions','prassoai/macroscope-actions'))
+          post('foreign_hello', mk('foreign_hello','octocat/Hello-World'))
+          post('case_own', mk('case_own','Antonyoww/Ritual-Chain-Workshop'))
+          post('slash_own', mk('slash_own','antonyoww/ritual-chain-workshop/'))
+          post('approx_noagent', {'repository':'antonyoww/ritual-chain-workshop','review':{'kind':'approvability'},'commit':own_sha,'base':own_parent,'pullRequest':1,'idempotencyDiscriminator':'i4612v2-approx-%s'%uuid.uuid4()})
+          def status(token, runid, label):
+              req=urllib.request.Request(API+'/'+runid, headers={'Authorization':'Bearer '+token,'X-Macroscope-Action-Version':'v1','Accept':'application/json','User-Agent':'i4612'}, method='GET')
+              t0=time.time(); th=None
+              try:
+                  with urllib.request.urlopen(req, timeout=60) as r: c=r.status; b=r.read().decode('utf-8','replace'); th=r.headers
+              except urllib.error.HTTPError as e: c=e.code; b=e.read().decode('utf-8','replace'); th=e.headers
+              except Exception as e: c=None; b=str(e); th=None
+              xid=th.get('X-Request-Id') if th else None
+              print('STATUS', label, 'CODE', c, 'MS', int((time.time()-t0)*1000), 'XREQID', xid, 'BODY', b[:1200])
+          rid_own=r_own.get('runId'); tok_own=r_own.get('jobToken')
+          rid_f=r_fields.get('runId'); tok_f=r_fields.get('jobToken')
+          print('TOKENS own_rid', rid_own, 'own_tok_len', len(tok_own or ''), 'fields_rid', rid_f, 'fields_tok_len', len(tok_f or ''))
+          print('OWN_KEYS', sorted(r_own.keys()))
+          Z='00000000-0000-0000-0000-000000000000'
+          if rid_own and tok_own:
+              status(tok_own, rid_own, 'ownrun')
+              status(tok_own, Z, 'unknown_run_zeros')
+              status(oidc, rid_own, 'oidc_token_as_status')
+              if rid_f and rid_f!=rid_own: status(tok_own, rid_f, 'crossrun_own_token_fields_runid')
+              if tok_f and tok_f!=tok_own: status(tok_f, rid_own, 'crossrun_fields_token_own_runid')
+              for i in range(3):
+                  time.sleep(8); status(tok_own, rid_own, 'poll%d'%i)
           PY
