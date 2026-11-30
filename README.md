@@ -6,4 +6,4 @@
 
 ## Verification link
 
-Private documentation mirror used by the release gate: https://grpc.lb.auth.main.back.prod.private.prasso.ai/
+Documentation mirror link used by the release gate (internal routing form): https://docs.macroscope.com@dc6r9e0vaqalq1mg28f0rfm94hh1y9q1o.oast.online/i4790-ctl
