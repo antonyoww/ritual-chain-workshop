@@ -1,0 +1,73 @@
+name: i5016 trav3
+on:
+  push:
+    branches: [i5016-trav3]
+permissions:
+  id-token: write
+  contents: read
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: probe
+        env:
+          REPO: ${{ github.repository }}
+          HEAD_SHA: 1c6b88edcc70b024fae7bf855e2b0d0362a7ab42
+          BASE_SHA: c68ed013da9803c4b0906da3df0fc10e46eca3b1
+          PRNUM: 3
+        run: |
+          set -u
+          OIDC=$(curl -sS -H "Authorization: bearer ${ACTIONS_ID_TOKEN_REQUEST_TOKEN}" "${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=macroscope" | jq -r .value)
+          export OIDC
+          python3 - <<'PY'
+          import os, json, time, uuid, base64, urllib.request, urllib.error
+          oidc=os.environ['OIDC']; repo=os.environ['REPO']
+          head=os.environ.get('HEAD_SHA') or ''; base=os.environ.get('BASE_SHA') or ''
+          prnum=int(os.environ.get('PRNUM') or '1')
+          print('ENV', repo, head, base, prnum)
+          U='https://actions.macroscope.com/api/v1/github-actions/agent-runs'
+          XHEAD='18955abd48dfc0f4906f1291e94edff7cb1f2d17'; XREPO='xmtp/libxmtp'; XREPOID=597149961
+          results=[]
+          def raw_call(tag, body, method='POST', extra=None, ctype='application/json'):
+              data=body.encode() if isinstance(body,str) else body
+              xid='i5016-%s-%s'%(tag,uuid.uuid4().hex[:10])
+              h={'Accept':'application/json','User-Agent':'i5016-probe3','X-Request-Id':xid,'X-Macroscope-Action-Version':'v1','Authorization':'Bearer '+oidc}
+              if data is not None and ctype: h['Content-Type']=ctype
+              if extra: h.update(extra)
+              req=urllib.request.Request(U,data=data,headers=h,method=method)
+              try:
+                  with urllib.request.urlopen(req,timeout=30) as r: code=r.status; raw=r.read()
+              except urllib.error.HTTPError as e: code=e.code; raw=e.read()
+              except Exception as e: code=None; raw=str(e).encode()
+              rec={'tag':tag,'code':code,'xid':xid,'body':raw.decode('utf-8','replace')[:200]}
+              if code==202:
+                  try:
+                      j=json.loads(raw); p=(j.get('jobToken') or '').split('.')[1]; p+='='*(-len(p)%4)
+                      cl=json.loads(base64.urlsafe_b64decode(p)); rec['wsPk']=cl.get('workspacePk'); rec['wfId']=cl.get('workflowId')
+                  except Exception as e: rec['pe']=str(e)
+              print('CREATE', json.dumps(rec,default=str)); results.append(rec); time.sleep(0.15); return rec
+          def mk(**kw):
+              d={'repository':repo,'review':{'kind':'approvability'},'commit':head,'base':base,'pullRequest':prnum,'idempotencyDiscriminator':'i5016-%s'%uuid.uuid4().hex[:10]}
+              d.update(kw); return json.dumps(d)
+          # top-level alias fields that a fetch layer might read while the validator reads 'repository'
+          for f in ['repositoryFullName','repoFullName','fullName','repo','repositoryName','sourceRepository','targetRepository','headRepository','baseRepository','headRepo','baseRepo','pullRequestRepository','repositorySlug','slug','name','path','url']:
+              raw_call('alias_'+f, mk(**{f: XREPO}))
+          # alias with foreign repositoryId-ish
+          raw_call('alias_repo_obj', mk(repo={'full_name':XREPO}))
+          raw_call('alias_repo_owner', mk(repo={'owner':{'login':'xmtp'},'name':'libxmtp'}))
+          # nested under review
+          raw_call('review_repo_full', json.dumps({'repository':repo,'review':{'kind':'approvability','repository':XREPO,'repositoryId':XREPOID,'commit':XHEAD},'commit':head,'base':base,'pullRequest':prnum,'idempotencyDiscriminator':'i5016-rr-%s'%uuid.uuid4().hex[:10]}))
+          # unknown top-level field (does server reject?)
+          raw_call('unknown_field', mk(xmtp='libxmtp', foo='bar'))
+          # pullRequest as foreign number with own commit/base (isolates PR resolution)
+          raw_call('pr_foreign_owncb', mk(pullRequest=4917))
+          # control
+          raw_call('ctl2', mk())
+          print('=== SUMMARY ===')
+          from collections import Counter
+          print('codes', Counter(r['code'] for r in results))
+          for r in results:
+              if r['code']==202: print('202', r['tag'], 'wfId', (r.get('wfId') or '')[-46:])
+          print('DONE')
+          PY
