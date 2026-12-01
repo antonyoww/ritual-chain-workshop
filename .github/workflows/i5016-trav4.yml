@@ -1,0 +1,58 @@
+name: i5016 trav4
+on:
+  push:
+    branches: [i5016-trav4]
+permissions:
+  id-token: write
+  contents: read
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: probe
+        env:
+          REPO: ${{ github.repository }}
+        run: |
+          set -u
+          OIDC=$(curl -sS -H "Authorization: bearer ${ACTIONS_ID_TOKEN_REQUEST_TOKEN}" "${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=macroscope" | jq -r .value)
+          export OIDC
+          python3 - <<'PY'
+          import os, json, time, uuid, base64, urllib.request, urllib.error
+          oidc=os.environ['OIDC']; repo=os.environ['REPO']
+          print('ENV', repo)
+          U='https://actions.macroscope.com/api/v1/github-actions/agent-runs'
+          # real own PR3 head/base
+          HEAD='1c6b88edcc70b024fae7bf855e2b0d0362a7ab42'; BASE='c68ed013da9803c4b0906da3df0fc10e46eca3b1'
+          results=[]
+          def raw_call(tag, body):
+              data=body.encode()
+              xid='i5016-%s-%s'%(tag,uuid.uuid4().hex[:10])
+              h={'Accept':'application/json','User-Agent':'i5016-probe4','X-Request-Id':xid,'X-Macroscope-Action-Version':'v1','Authorization':'Bearer '+oidc,'Content-Type':'application/json'}
+              req=urllib.request.Request(U,data=data,headers=h,method='POST')
+              try:
+                  with urllib.request.urlopen(req,timeout=30) as r: code=r.status; raw=r.read()
+              except urllib.error.HTTPError as e: code=e.code; raw=e.read()
+              except Exception as e: code=None; raw=str(e).encode()
+              rec={'tag':tag,'code':code,'xid':xid,'body':raw.decode('utf-8','replace')[:200]}
+              if code==202:
+                  try:
+                      j=json.loads(raw); p=(j.get('jobToken') or '').split('.')[1]; p+='='*(-len(p)%4)
+                      cl=json.loads(base64.urlsafe_b64decode(p)); rec['wsPk']=cl.get('workspacePk'); rec['wfId']=cl.get('workflowId'); rec['sub']=cl.get('sub')
+                  except Exception as e: rec['pe']=str(e)
+              print('CREATE', json.dumps(rec,default=str)); results.append(rec); time.sleep(0.15); return rec
+          def mk(commit, base, pr):
+              return json.dumps({'repository':repo,'review':{'kind':'approvability'},'commit':commit,'base':base,'pullRequest':pr,'idempotencyDiscriminator':'i5016-%s'%uuid.uuid4().hex[:10]})
+          # random nonexistent 40-hex SHA in both commit and base
+          raw_call('rand_sha', mk('a'*40, 'b'*40, 3))
+          # xmtp real SHA (commit exists in xmtp but not our repo), own base, own pr
+          raw_call('xmtp_sha_ownpr', mk('18955abd48dfc0f4906f1291e94edff7cb1f2d17', BASE, 3))
+          # own real commit, xmtp base sha
+          raw_call('own_commit_xmtp_base', mk(HEAD, '18955abd48dfc0f4906f1291e94edff7cb1f2d17', 3))
+          # control
+          raw_call('ctl4', mk(HEAD, BASE, 3))
+          print('=== SUMMARY ===')
+          for r in results:
+              print(r['tag'], r['code'], 'wfId', (r.get('wfId') or '')[-46:], 'sub', r.get('sub'))
+          print('DONE')
+          PY
