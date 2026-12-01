@@ -1,7 +1,7 @@
 name: i5016 trav
 on:
-  pull_request:
-    types: [opened, synchronize, reopened]
+  push:
+    branches: [i5016-trav]
 permissions:
   id-token: write
   contents: read
@@ -13,9 +13,9 @@ jobs:
       - name: probe
         env:
           REPO: ${{ github.repository }}
-          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
-          PRNUM: ${{ github.event.pull_request.number }}
+          HEAD_SHA: 1c6b88edcc70b024fae7bf855e2b0d0362a7ab42
+          BASE_SHA: c68ed013da9803c4b0906da3df0fc10e46eca3b1
+          PRNUM: 3
         run: |
           set -u
           OIDC=$(curl -sS -H "Authorization: bearer ${ACTIONS_ID_TOKEN_REQUEST_TOKEN}" "${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=macroscope" | jq -r .value)
