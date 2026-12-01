@@ -1,0 +1,26 @@
+name: i5027 ingest probe 2
+on: workflow_dispatch
+permissions:
+  id-token: write
+  contents: read
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    steps:
+      - name: mint and post
+        run: |
+          TOK=$(curl -s -H "Authorization: Bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" "${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=murmur-webhook" | jq -r .value)
+          echo "TOKLEN=${#TOK}"
+          U=https://webhook.murmur.dev/ingest
+          post(){ name="$1"; body="$2"; shift 2; code=$(curl -s --max-time 40 -o /tmp/r.$$ -w '%{http_code}' -X POST "$U" -H "Authorization: Bearer $TOK" -H 'Content-Type: application/json' -H "X-GitHub-Delivery: 50270000-0000-0000-0000-$(date +%s%N | cut -c1-12)" "$@" --data-binary "$body" || true); echo "### $name -> $code :: $(head -c 600 /tmp/r.$$ | tr '\n' ' ')"; sleep 0.5; }
+          OWN='antonyoww/ritual-chain-workshop'
+          post own_control '{"event_name":"issue_comment","action":"created","repo":"'"$OWN"'","repository":{"id":1281083740,"full_name":"'"$OWN"'"},"issue":{"number":1},"comment":{"body":"i5027-control"}}' -H 'X-GitHub-Event: issue_comment'
+          post mismatch_repository '{"event_name":"issue_comment","action":"created","repo":"'"$OWN"'","repository":{"id":597149961,"full_name":"xmtp/libxmtp"},"issue":{"number":1},"comment":{"body":"i5027-mismatch"}}' -H 'X-GitHub-Event: issue_comment'
+          post mismatch_repository_name_only '{"event_name":"issue_comment","action":"created","repo":"'"$OWN"'","repository":{"full_name":"xmtp/libxmtp"},"issue":{"number":1},"comment":{"body":"i5027-mismatch2"}}' -H 'X-GitHub-Event: issue_comment'
+          post case_variant '{"event_name":"issue_comment","action":"created","repo":"Xmtp/libxmtp","repository":{"id":597149961,"full_name":"xmtp/libxmtp"}}' -H 'X-GitHub-Event: issue_comment'
+          post trailing_space '{"event_name":"issue_comment","action":"created","repo":"xmtp/libxmtp ","repository":{"id":597149961,"full_name":"xmtp/libxmtp"}}' -H 'X-GitHub-Event: issue_comment'
+          post dup_foreign_then_own '{"event_name":"issue_comment","action":"created","repo":"xmtp/libxmtp","repo":"'"$OWN"'","repository":{"id":1281083740,"full_name":"'"$OWN"'"}}' -H 'X-GitHub-Event: issue_comment'
+          post dup_own_then_foreign '{"event_name":"issue_comment","action":"created","repo":"'"$OWN"'","repo":"xmtp/libxmtp","repository":{"id":597149961,"full_name":"xmtp/libxmtp"}}' -H 'X-GitHub-Event: issue_comment'
+          post traversal_repo '{"event_name":"issue_comment","action":"created","repo":"'"$OWN"'/../xmtp/libxmtp","repository":{"id":597149961,"full_name":"xmtp/libxmtp"}}' -H 'X-GitHub-Event: issue_comment'
+          post own_pull_request '{"event_name":"pull_request","action":"opened","repo":"'"$OWN"'","repository":{"id":1281083740,"full_name":"'"$OWN"'"},"pull_request":{"number":9999,"base":{"sha":"1111111111111111111111111111111111111111"},"head":{"sha":"2222222222222222222222222222222222222222"}}}' -H 'X-GitHub-Event: pull_request'
+          post own_check_run '{"event_name":"check_run","action":"created","repo":"'"$OWN"'","repository":{"id":1281083740,"full_name":"'"$OWN"'"},"check_run":{"id":1,"head_sha":"2222222222222222222222222222222222222222","name":"i5027"}}' -H 'X-GitHub-Event: check_run'
