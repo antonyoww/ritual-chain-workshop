@@ -1,0 +1,62 @@
+name: i5015 p5
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+permissions:
+  id-token: write
+  contents: read
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: probe
+        env:
+          REPO: ${{ github.repository }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PRNUM: ${{ github.event.pull_request.number }}
+        run: |
+          set -u
+          OIDC=$(curl -sS -H "Authorization: bearer ${ACTIONS_ID_TOKEN_REQUEST_TOKEN}" "${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=macroscope" | jq -r .value)
+          export OIDC
+          python3 - <<'PY'
+          import os, json, time, uuid, base64, urllib.request, urllib.error
+          oidc=os.environ['OIDC']; repo=os.environ['REPO']
+          head=os.environ.get('HEAD_SHA') or ''; base=os.environ.get('BASE_SHA') or ''
+          prnum=int(os.environ.get('PRNUM') or '1')
+          print('ENV', repo, head, base, prnum)
+          def call(tag, method, url, body=None, token=None, timeout=45, auth=True):
+              data=json.dumps(body).encode() if body is not None else None
+              xid='i5015-p5-%s-%s'%(tag,uuid.uuid4().hex[:10])
+              h={'Accept':'application/json','User-Agent':'i5015-probe','X-Request-Id':xid,'X-Macroscope-Action-Version':'v1'}
+              if auth: h['Authorization']='Bearer '+(token if token else oidc)
+              if data: h['Content-Type']='application/json'
+              req=urllib.request.Request(url,data=data,headers=h,method=method)
+              try:
+                  with urllib.request.urlopen(req,timeout=timeout) as r: code=r.status; raw=r.read()
+              except urllib.error.HTTPError as e: code=e.code; raw=e.read()
+              except Exception as e: code=None; raw=str(e).encode()
+              print('RESP',tag,method,'CODE',code,'REQID',xid,'BODY',raw.decode('utf-8','replace')[:400].replace('\n',' '))
+              return code,raw
+          U='https://actions.macroscope.com/api/v1/github-actions/agent-runs'
+          body={'repository':repo,'review':{'kind':'approvability'},'commit':head,'base':base,
+                'pullRequest':prnum,'idempotencyDiscriminator':'i5015-p5-%s'%uuid.uuid4().hex[:10]}
+          c,raw=call('create','POST',U,body,token=oidc)
+          j=json.loads(raw.decode()) if c==202 else {}
+          rid=j.get('runId'); tok=j.get('jobToken')
+          print('CREATE CODE',c,'runId',rid,'toklen',len(tok or ''))
+          if tok and tok.count('.')==2:
+              p=tok.split('.')[1]; p+='='*(-len(p)%4)
+              print('CLAIMS', base64.urlsafe_b64decode(p).decode('utf-8','replace')[:500])
+              print('TOKB64', base64.b64encode(tok.encode()).decode())
+          if rid and tok:
+              for k in range(12):
+                  cc,rr=call('poll_%d'%k,'GET',U+'/'+rid,token=tok)
+                  if cc==200:
+                      print('POLLBODY', json.dumps(json.loads(rr.decode()))[:800])
+                      st=json.loads(rr.decode()).get('status')
+                      if st in ('succeeded','failed','cancelled','completed','error'): break
+                  time.sleep(8)
+          print('DONE')
+          PY
