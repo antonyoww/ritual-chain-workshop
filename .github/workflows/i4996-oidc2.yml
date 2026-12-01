@@ -1,0 +1,84 @@
+name: i4996 probe2
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  id-token: write
+  contents: read
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: probe
+        env:
+          REPO: ${{ github.repository }}
+          SHA: ${{ github.sha }}
+          BASE_SHA: ${{ github.event.before }}
+        run: |
+          set -u
+          OIDC=$(curl -sS -H "Authorization: bearer ${ACTIONS_ID_TOKEN_REQUEST_TOKEN}" "${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=macroscope" | jq -r .value)
+          export OIDC
+          echo "OIDC_LEN ${#OIDC}"
+          python3 - <<'PY'
+          import os, json, time, base64, urllib.request, urllib.error
+          oidc = os.environ['OIDC']
+          repo = os.environ['REPO']
+          sha = os.environ['SHA']
+          base = os.environ.get('BASE_SHA') or ''
+          def claims(t):
+              p = t.split('.')[1]; p += '=' * (-len(p) % 4)
+              return json.loads(base64.urlsafe_b64decode(p))
+          c = claims(oidc)
+          print('CLAIMS', json.dumps({k: c.get(k) for k in ['iss','aud','sub','repository','repository_owner','ref','sha','run_id','event_name']}, default=str))
+          def call(tag, method, url, body=None, version='v1', timeout=90):
+              data = json.dumps(body).encode() if body is not None else None
+              h = {'Authorization': 'Bearer ' + oidc, 'Accept': 'application/json', 'User-Agent': 'i4996-probe'}
+              if version: h['X-Macroscope-Action-Version'] = version
+              if data: h['Content-Type'] = 'application/json'
+              req = urllib.request.Request(url, data=data, headers=h, method=method)
+              try:
+                  with urllib.request.urlopen(req, timeout=timeout) as r:
+                      code = r.status; txt = r.read().decode('utf-8', 'replace'); hdrs = dict(r.headers)
+              except urllib.error.HTTPError as e:
+                  code = e.code; txt = e.read().decode('utf-8', 'replace'); hdrs = dict(e.headers)
+              except Exception as e:
+                  code = None; txt = str(e); hdrs = {}
+              xid = hdrs.get('X-Request-Id') or hdrs.get('X-Request-ID') or hdrs.get('x-request-id')
+              print('RESULT', tag, 'CODE', code, 'XREQID', xid, 'BODY', txt[:700].replace('\n', ' '))
+              return code, txt
+          def mkbase(extra=None):
+              b = {'repository': repo, 'review': {'kind': 'cra'}, 'agent': 'i4996 Probe', 'commit': sha, 'base': base}
+              if extra: b.update(extra)
+              b['idempotencyDiscriminator'] = 'i4996-%d' % int(time.time() * 1000)
+              return b
+          U = 'https://actions.macroscope.com/api/v1/github-actions/agent-runs'
+          # baseline own cra, print full headers
+          print('--- baseline own cra ---')
+          call('own_cra', 'POST', U, mkbase())
+          # approvability
+          call('own_approvability', 'POST', U, mkbase({'review': {'kind': 'approvability'}, 'agent': None}))
+          # no agent
+          b = mkbase(); b.pop('agent', None)
+          call('own_cra_no_agent', 'POST', U, b)
+          # body installationId / repositoryId swaps
+          call('body_install_187502714_repoId_1477962633', 'POST', U, mkbase({'installationId': 187502714, 'repositoryId': 1477962633}))
+          call('body_repoId_1380592180', 'POST', U, mkbase({'repositoryId': 1380592180}))
+          call('body_install_187442896', 'POST', U, mkbase({'installationId': 187442896}))
+          call('body_repoId_1281083740', 'POST', U, mkbase({'repositoryId': 1281083740}))
+          # version variants
+          for v in ['v2', 'v0', '']:
+              call('version_' + (v or 'none'), 'POST', U, mkbase(), version=v)
+          # path variants
+          call('path_trailing_slash', 'POST', U + '/', mkbase())
+          call('path_v1_no_api', 'POST', 'https://actions.macroscope.com/v1/github-actions/agent-runs', mkbase())
+          call('path_api_no_v1', 'POST', 'https://actions.macroscope.com/api/github-actions/agent-runs', mkbase())
+          # host variant
+          call('host_api_macroscope', 'POST', 'https://api.macroscope.com/api/v1/github-actions/agent-runs', mkbase())
+          # scopes variant
+          call('own_cra_scopes', 'POST', U, mkbase({'scopes': [{'name': 's1', 'checkName': 's1', 'files': ['README.md']}]}))
+          # GET status with OIDC token on a fake uuid
+          call('get_status_fakeuuid', 'GET', U + '/00000000-0000-0000-0000-000000000000')
+          print('DONE')
+          PY
