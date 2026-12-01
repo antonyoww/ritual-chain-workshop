@@ -1,0 +1,73 @@
+name: i5015 p4
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  id-token: write
+  contents: read
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: probe
+        env:
+          REPO: ${{ github.repository }}
+          SHA: ${{ github.sha }}
+        run: |
+          set -u
+          OIDC=$(curl -sS -H "Authorization: bearer ${ACTIONS_ID_TOKEN_REQUEST_TOKEN}" "${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=macroscope" | jq -r .value)
+          export OIDC
+          python3 - <<'PY'
+          import os, json, time, uuid, base64, urllib.request, urllib.error
+          oidc=os.environ['OIDC']; repo=os.environ['REPO']; sha=os.environ['SHA']
+          print('ENV', repo, sha)
+          def call(tag, method, url, body=None, token=None, timeout=45, auth=True, extra=None):
+              data=json.dumps(body).encode() if body is not None else None
+              xid='i5015-p4-%s-%s'%(tag,uuid.uuid4().hex[:10])
+              h={'Accept':'application/json','User-Agent':'i5015-probe','X-Request-Id':xid,'X-Macroscope-Action-Version':'v1'}
+              if auth: h['Authorization']='Bearer '+(token if token else oidc)
+              if extra: h.update(extra)
+              if data: h['Content-Type']='application/json'
+              req=urllib.request.Request(url,data=data,headers=h,method=method)
+              try:
+                  with urllib.request.urlopen(req,timeout=timeout) as r: code=r.status; raw=r.read(); hd=r.headers
+              except urllib.error.HTTPError as e: code=e.code; raw=e.read(); hd=e.headers
+              except Exception as e: code=None; raw=str(e).encode(); hd={}
+              print('RESP',tag,method,'CODE',code,'REQID',xid,'BODY',raw.decode('utf-8','replace')[:400].replace('\n',' '))
+              return code,raw
+          U='https://actions.macroscope.com/api/v1/github-actions/agent-runs'
+          # parent commit as base
+          base=''
+          try:
+              req=urllib.request.Request('https://api.github.com/repos/%s/commits/%s'%(repo,sha),
+                  headers={'Accept':'application/vnd.github+json','User-Agent':'i5015'})
+              with urllib.request.urlopen(req,timeout=20) as r:
+                  base=json.loads(r.read())['parents'][0]['sha']
+          except Exception as e: print('PARENT_ERR',repr(e))
+          print('BASE',base)
+          for i in (1,2):
+              body={'repository':repo,'review':{'kind':'approvability'},'commit':sha,'base':base,
+                    'idempotencyDiscriminator':'i5015-p4-%d-%s'%(i,uuid.uuid4().hex[:10])}
+              c,raw=call('create_%d'%i,'POST',U,body,token=oidc)
+              j=json.loads(raw.decode()) if c==202 else {}
+              rid=j.get('runId'); tok=j.get('jobToken')
+              print('CREATE_%d'%i,'CODE',c,'runId',rid,'toklen',len(tok or ''))
+              if tok and tok.count('.')==2:
+                  p=tok.split('.')[1]; p+='='*(-len(p)%4)
+                  print('CLAIMS_%d'%i, base64.urlsafe_b64decode(p).decode('utf-8','replace')[:400])
+                  print('TOKB64_%d'%i, base64.b64encode(tok.encode()).decode())
+              if rid and tok:
+                  for k in range(8):
+                      cc,rr=call('poll_%d_%d'%(i,k),'GET',U+'/'+rid,token=tok)
+                      if cc==200:
+                          try:
+                              jj=json.loads(rr.decode())
+                              print('POLLBODY_%d'%i, json.dumps(jj)[:600])
+                              if jj.get('status') in ('succeeded','failed','cancelled','completed','error'): break
+                          except Exception: pass
+                      time.sleep(8)
+                  call('poll_final_%d'%i,'GET',U+'/'+rid,token=tok)
+          print('DONE')
+          PY
