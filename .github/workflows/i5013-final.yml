@@ -1,0 +1,82 @@
+name: i5013 final
+on:
+  workflow_dispatch:
+permissions:
+  id-token: write
+  contents: read
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: probe
+        run: |
+          OIDC=$(curl -sS -H "Authorization: bearer ${ACTIONS_ID_TOKEN_REQUEST_TOKEN}" "${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=macroscope" | jq -r .value)
+          export OIDC
+          python3 - <<'PY'
+          import os, json, time, base64, uuid, http.client
+          OIDC=os.environ['OIDC']
+          HOST='actions.macroscope.com'; P='/api/v1/github-actions/agent-runs'
+          R='antonyoww/ritual-chain-workshop'
+          H='6c2d08bdcce5c1071e58e3201ec4878f86412555'; B='f50e17834af6982522752225c732b485e96e97e8'
+          T3H='ba428302e694472ffb5a04b4981882d96a35a8fd'; T3B='af4208eb0a13422ea57bb58032ba99b6670426d4'
+          def call(tag, method, path, body=None, auth=None, raw=None, timeout=30):
+              data = raw if raw is not None else (json.dumps(body).encode() if body is not None else None)
+              xid='i5013c-%s-%s'%(tag,uuid.uuid4().hex[:10])
+              conn=None
+              try:
+                  conn=http.client.HTTPSConnection(HOST,timeout=timeout)
+                  conn.putrequest(method,path,skip_host=True,skip_accept_encoding=True)
+                  conn.putheader('Host',HOST)
+                  for k,v in [('Authorization','Bearer '+(auth or OIDC)),('Accept','application/json'),('User-Agent','i5013c'),('X-Request-Id',xid),('X-Macroscope-Action-Version','v1')]: conn.putheader(k,v)
+                  if data is not None:
+                      conn.putheader('Content-Type','application/json'); conn.putheader('Content-Length',str(len(data)))
+                  conn.endheaders(data)
+                  r=conn.getresponse(); out=r.read(); st=r.status
+              except Exception as e:
+                  print('ERR',tag,repr(e)); return None,b''
+              finally:
+                  if conn: conn.close()
+              print('RESP',tag,'CODE',st,'BODY',out.decode('utf-8','replace')[:260].replace('\n',' '))
+              return st,out
+          def claims(t):
+              try:
+                  p=t.split('.')[1]; p+='='*(-len(p)%4); return json.loads(base64.urlsafe_b64decode(p))
+              except Exception: return {}
+          def mk(tag, **kw):
+              b={'repository':R,'review':{'kind':'approvability'},'commit':H,'base':B,'pullRequest':1}; b.update(kw)
+              return call(tag,'POST',P,b)
+          # A: baseline own control, capture full jobToken, poll
+          st,out=mk('a_own_ctl')
+          tok=None
+          if st==202:
+              j=json.loads(out); tok=j['jobToken']; rid=j['runId']
+              print('A_OWN runId',rid,'toklen',len(tok),'wsPk',json.dumps(claims(tok).get('workspacePk')))
+              for n in range(1,7):
+                  st2,o2=call('a_poll%d'%n,'GET',P+'/'+rid,auth=tok)
+                  if st2==200:
+                      print('A_STATUS',o2.decode('utf-8','replace')[:500].replace('\n',' ')); break
+                  time.sleep(8)
+          # B: foreign repositoryId, capture full jobToken, poll, and see if it ever binds elsewhere
+          st,out=mk('b_foreign_rid', repositoryId=1153130349, installationId=187502714)
+          if st==202:
+              j=json.loads(out); tok2=j['jobToken']; rid2=j['runId']
+              c=claims(tok2); print('B_FRID runId',rid2,'toklen',len(tok2),'wsPk',json.dumps(c.get('workspacePk')),'wf',c.get('workflowId'))
+              for n in range(1,5):
+                  st3,o3=call('b_poll%d'%n,'GET',P+'/'+rid2,auth=tok2)
+                  if st3==200: print('B_STATUS',o3.decode('utf-8','replace')[:400].replace('\n',' ')); break
+                  time.sleep(6)
+          # C: cross-repo pullRequest reference forms (foreign PR in a foreign repo)
+          for tag,pr in [('c01_str_ref','pingdotgg/t3code#46069'),('c02_str_num','46069'),('c03_obj',{'owner':'pingdotgg','repo':'t3code','number':46069}),('c04_url','https://github.com/pingdotgg/t3code/pull/46069'),('c05_arr',[46069]),('c06_float',46069.0)]:
+              mk(tag, pullRequest=pr)
+              time.sleep(0.3)
+          # D: foreign commit/base with own repository (should 404) + own commit with foreign base
+          mk('d01_foreign_commit', commit=T3H)
+          mk('d02_foreign_base', base=T3B)
+          mk('d03_both_foreign', commit=T3H, base=T3B)
+          # E: nested review with foreign repository+commit while top-level own
+          call('e01_nested_foreign','POST',P,{'repository':R,'review':{'kind':'approvability','repository':'pingdotgg/t3code','commit':T3H},'commit':H,'base':B,'pullRequest':1})
+          # F: top-level own, review.kind approvability, plus foreign 'base' as owner/repo#sha
+          mk('f01_base_ref', base='pingdotgg/t3code@'+T3B)
+          print('DONE')
+          PY
