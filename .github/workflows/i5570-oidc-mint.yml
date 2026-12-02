@@ -1,18 +1,30 @@
-name: i5570-oidc-mint
+name: i5570-oidc-probe
 on:
   workflow_dispatch:
 permissions:
   id-token: write
   contents: read
 jobs:
-  mint:
+  probe:
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 6
     steps:
-      - name: mint
+      - name: probe
         run: |
-          set -e
-          for aud in murmur murmur-codec murmur-api murmur-codec-nonprod macroscope prasso localagent; do
-            T=$(curl -s -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=$aud" | python3 -c 'import sys,json;print(json.load(sys.stdin)["value"])')
-            echo "TOKEN_${aud}=${T}"
+          set -u
+          mint() { curl -s -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" "$1" | jq -r .value; }
+          probe() {
+            aud="$1"; url="$2"; data="$3"; tok="$4"
+            code=$(curl -s -m 20 -o /tmp/b -w '%{http_code}' -X POST "$url" -H 'content-type: application/json' -H "Authorization: Bearer $tok" --data "$data")
+            echo "RESP|$aud|$url|$code|$(head -c 300 /tmp/b | tr '\n' ' ')"
+          }
+          for aud in murmur murmur-codec murmur-codec-nonprod macroscope prasso localagent murmur-api; do
+            T=$(mint "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=$aud")
+            probe "$aud" "https://murmur-codec.nonprod.prasso.ai/" '{"payloads":[]}' "$T"
+            probe "$aud" "https://murmur-codec.nonprod.prasso.ai/codec/encode" '{}' "$T"
           done
+          TN=$(mint "$ACTIONS_ID_TOKEN_REQUEST_URL")
+          probe "noaud" "https://murmur-codec.nonprod.prasso.ai/" '{"payloads":[]}' "$TN"
+          probe "noaud" "https://murmur-vprox.nonprod.prasso.ai/connect" '{"PeerPublicKey":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="}' "$TN"
+          VM=$(mint "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=murmur")
+          probe "murmur" "https://murmur-vprox.nonprod.prasso.ai/connect" '{"PeerPublicKey":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="}' "$VM"
