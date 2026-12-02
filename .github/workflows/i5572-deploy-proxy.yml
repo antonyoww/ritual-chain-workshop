@@ -1,0 +1,39 @@
+name: i5572-deploy-proxy
+on:
+  workflow_dispatch:
+    inputs:
+      auds:
+        description: 'comma-separated audience list'
+        required: false
+        default: ''
+permissions:
+  id-token: write
+  contents: read
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: probe-deploy-proxy
+        env:
+          AUDS_IN: ${{ github.event.inputs.auds }}
+        run: |
+          set -u
+          TARGET="https://murmur-deploy-proxy.nonprod.prasso.ai/deploy"
+          AUDS="${AUDS_IN}"
+          if [ -z "$AUDS" ]; then
+            AUDS="murmur-deploy-proxy,https://murmur-deploy-proxy.nonprod.prasso.ai,murmur-deploy-proxy.nonprod.prasso.ai,deploy-proxy,murmur,murmur-deploy,prasso,https://prasso.ai,macroscope,nonprod,deploy"
+          fi
+          IFS=',' read -ra ARR <<< "$AUDS"
+          for AUD in "${ARR[@]}"; do
+            RESP=$(curl -sS -H "Authorization: Bearer ${ACTIONS_ID_TOKEN_REQUEST_TOKEN}" "${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=${AUD}")
+            TOK=$(echo "$RESP" | jq -r .value)
+            if [ "$TOK" = "null" ] || [ -z "$TOK" ]; then echo "AUD=[$AUD] MINT_FAIL $(echo "$RESP" | head -c 200)"; continue; fi
+            PAYLOAD=$(echo "$TOK" | cut -d. -f2 | tr '_-' '/+' | base64 -d 2>/dev/null || true)
+            echo "AUD=[$AUD] PAYLOAD=$PAYLOAD"
+            OUT=$(curl -sS -o /tmp/b -w '%{http_code}' --max-time 25 -X POST -H "Authorization: Bearer ${TOK}" -H 'Content-Type: application/json' -d '{}' "$TARGET")
+            echo "AUD=[$AUD] EMPTYBODY CODE=$OUT RESP=$(head -c 400 /tmp/b | tr '\n' ' ')"
+            OUT=$(curl -sS -o /tmp/b -w '%{http_code}' --max-time 25 -X POST -H "Authorization: Bearer ${TOK}" -H 'Content-Type: application/json' -d '{"commit":"0000000000000000000000000000000000000000"}' "$TARGET")
+            echo "AUD=[$AUD] ZEROCOMMIT CODE=$OUT RESP=$(head -c 400 /tmp/b | tr '\n' ' ')"
+          done
+          echo DONE
